@@ -234,7 +234,7 @@ BarWidget {
           id: scrollAnim
           running: labelText.needsScroll && !root.popupOpen && !root.bar.vertical
           loops: Animation.Infinite
-          duration: Math.max(6000, labelText.implicitWidth * 25)
+          duration: Style.duration(Math.max(6000, labelText.implicitWidth * 25))
           from: scrollClip.width
           to: -labelText.implicitWidth
           easing.type: Easing.Linear
