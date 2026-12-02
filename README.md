@@ -297,6 +297,13 @@ newest 64 are kept). That PPM is the only image the shell loads.
 error bodies and redirects included, and gives up on a body still arriving
 after 20 seconds.
 
+Both helpers write their state and cache files the same way: into a `0700`
+directory of yours, as a new file with an unpredictable name created
+exclusively and without following symlinks, then renamed over the old one. An
+existing entry is reused or replaced only if it is a regular file of yours
+with a single link, so a symlink or hard link planted under one of those fixed
+names never redirects a write to another file.
+
 ## Develop
 
 ```bash

@@ -21,10 +21,13 @@ panel just shows its placeholder.
 import hashlib
 import os
 import resource
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -54,9 +57,59 @@ DECODE_LIMITS = [
     "-limit", "time", str(DEADLINE),
 ]
 
-CACHE_DIR = os.path.join(
+APP_CACHE_DIR = os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
-    "omarchy-media-search", "art")
+    "omarchy-media-search")
+CACHE_DIR = os.path.join(APP_CACHE_DIR, "art")
+# A work directory left behind by a killed helper is removed after this long.
+STALE_WORK = 3600
+WORK_PREFIX = ".work-"
+
+# Cache names are predictable (a hash of the URL), so another process running
+# as this user could pre-place a symlink or hard link under one of them. The
+# helper never follows a link or writes into an existing file there: the
+# download and the decoder's output live in a fresh mkdtemp directory with an
+# unpredictable name, every file in it is created exclusively and without
+# following links, and the finished PPM is renamed into place, which only
+# swaps the directory entry. A cache entry is used, touched or replaced only
+# if it is a regular file of ours with a single link.
+
+
+def private_dir(path):
+    """Create path (0700) if needed and return an fd for it, refusing a
+    symlink in its place or a directory owned by someone else."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid():
+            raise PermissionError("%s is not owned by this user" % path)
+        if info.st_mode & 0o077:
+            os.fchmod(fd, 0o700)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def is_private_file(info):
+    """A regular file of ours with no other name pointing at it."""
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and info.st_uid == os.getuid())
+
+
+def lstat_at(dfd, name):
+    try:
+        return os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def create_new(path):
+    """Open a new private file for writing; fails if anything is already
+    there, a symlink included."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    return os.fdopen(fd, "wb")
 
 
 class HttpOnlyRedirects(urllib.request.HTTPRedirectHandler):
@@ -75,13 +128,33 @@ class HttpOnlyRedirects(urllib.request.HTTPRedirectHandler):
         return new
 
 
-def prune():
+def prune(dfd):
+    """Keep the KEEP_FILES most recently used conversions and clear out work
+    directories a killed helper left behind. Only directory entries are
+    removed, never anything a link points at."""
     try:
-        entries = [os.path.join(CACHE_DIR, n) for n in os.listdir(CACHE_DIR)]
-        entries = [p for p in entries if os.path.isfile(p)]
-        entries.sort(key=os.path.getmtime, reverse=True)
-        for path in entries[KEEP_FILES:]:
-            os.remove(path)
+        # A fresh fd for the listing: btrfs leaves entries created after a
+        # directory was opened out of that fd's first readdir, which would
+        # hide the PPM just added.
+        lfd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=dfd)
+        try:
+            names = os.listdir(lfd)
+        finally:
+            os.close(lfd)
+        files = []
+        now = time.time()
+        for name in names:
+            info = lstat_at(dfd, name)
+            if info is None:
+                continue
+            if name.startswith(WORK_PREFIX):
+                if stat.S_ISDIR(info.st_mode) and info.st_mtime + STALE_WORK < now:
+                    shutil.rmtree(name, dir_fd=dfd, ignore_errors=True)
+            elif stat.S_ISREG(info.st_mode):
+                files.append((info.st_mtime, name))
+        files.sort(reverse=True)
+        for _, name in files[KEEP_FILES:]:
+            os.unlink(name, dir_fd=dfd)
     except OSError:
         pass
 
@@ -105,7 +178,7 @@ def download(url, tmp):
             if length and length.isdigit() and int(length) > MAX_BYTES:
                 return False
             size = 0
-            with open(tmp, "wb") as out:
+            with create_new(tmp) as out:
                 while True:
                     chunk = resp.read1(CHUNK)
                     if not chunk:
@@ -132,7 +205,7 @@ def copy_local(path, tmp):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_BYTES:
             return False
-        with os.fdopen(fd, "rb") as src, open(tmp, "wb") as out:
+        with os.fdopen(fd, "rb") as src, create_new(tmp) as out:
             fd = -1
             data = src.read(MAX_BYTES + 1)
             if not data or len(data) > MAX_BYTES:
@@ -171,13 +244,14 @@ def limit_decoder():
     resource.setrlimit(resource.RLIMIT_CPU, (DEADLINE, DEADLINE))
 
 
-def convert(src, dest):
-    """Decode src (first frame only) and write a stripped PPM of at most
-    THUMB x THUMB pixels to dest."""
+def convert(src, work, dfd, name):
+    """Decode src (first frame only) into a stripped PPM of at most
+    THUMB x THUMB pixels inside work, then rename it to name in the cache
+    directory dfd."""
     coder = sniff(src)
     if not coder:
         return False
-    out = dest + ".%d.ppm" % os.getpid()
+    out = os.path.join(work, "out.ppm")
     try:
         result = subprocess.run(
             ["magick", *DECODE_LIMITS, "%s:%s[0]" % (coder, src),
@@ -188,38 +262,51 @@ def convert(src, dest):
             preexec_fn=limit_decoder)
         if result.returncode != 0:
             return False
-        if not 0 < os.path.getsize(out) <= MAX_OUTPUT:
-            return False
-        with open(out, "rb") as f:
+        fd = os.open(out, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as f:
+            info = os.fstat(f.fileno())
+            if not is_private_file(info) or not 0 < info.st_size <= MAX_OUTPUT:
+                return False
             if f.read(2) != b"P6":
                 return False
-        os.replace(out, dest)
+            os.fchmod(f.fileno(), 0o600)
+        existing = lstat_at(dfd, name)
+        if existing is not None and not is_private_file(existing):
+            return False
+        os.replace(out, name, dst_dir_fd=dfd)
         return True
     except (OSError, subprocess.SubprocessError):
         return False
-    finally:
-        if os.path.exists(out):
-            os.remove(out)
 
 
 def resolve(url, key, obtain):
     """Shared by both commands: reuse the cached conversion for key, or
-    obtain the original into a temporary file and convert it."""
-    os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
-    dest = os.path.join(CACHE_DIR, hashlib.sha256(key.encode()).hexdigest()[:32] + ".ppm")
-    if os.path.isfile(dest):
-        os.utime(dest)
-    else:
-        tmp = dest + ".%d.src" % os.getpid()
-        try:
-            if not obtain(tmp) or not convert(tmp, dest):
+    obtain the original into a private work directory and convert it."""
+    try:
+        os.close(private_dir(APP_CACHE_DIR))
+        dfd = private_dir(CACHE_DIR)
+    except OSError:
+        return 1
+    try:
+        name = hashlib.sha256(key.encode()).hexdigest()[:32] + ".ppm"
+        info = lstat_at(dfd, name)
+        if info is not None:
+            if not is_private_file(info):
                 return 1
-        finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        prune()
-    print("%s\t%s" % (dest, url))
-    return 0
+            os.utime(name, dir_fd=dfd, follow_symlinks=False)
+        else:
+            work = tempfile.mkdtemp(prefix=WORK_PREFIX, dir=CACHE_DIR)
+            try:
+                if not obtain(os.path.join(work, "src")) or not convert(
+                        os.path.join(work, "src"), work, dfd, name):
+                    return 1
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+            prune(dfd)
+        print("%s\t%s" % (os.path.join(CACHE_DIR, name), url))
+        return 0
+    finally:
+        os.close(dfd)
 
 
 def cmd_fetch(args):
