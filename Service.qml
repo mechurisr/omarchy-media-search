@@ -23,15 +23,24 @@ Item {
   property string lastLocalVideoId: ""
   property var autoplayHistory: []
   // mpv gets one URL per track, so its MPRIS player never offers next or
-  // previous. For a YouTube track streamed by mpv, next asks for a related
-  // track and previous walks back through the tracks played before it. The
-  // track is known by its URL rather than by playerProc, so an mpv left
-  // playing across a shell restart still skips.
+  // previous. For a track this widget streams, next asks for a related track
+  // and previous walks back through the tracks played before it.
+  //
+  // Ownership travels with the mpv process itself: the URL it was started
+  // with carries ownMarker, and mpv reports that URL as xesam:url. So an mpv
+  // this widget started is still recognised after a shell restart, while an
+  // mpv launched any other way, even on a YouTube URL, never is, and is only
+  // ever paused, never quit.
+  readonly property string ownMarker: "omarchy-media-search=1"
   property var localBackStack: []
+
+  function localUrl(id) {
+    return "https://www.youtube.com/watch?v=" + id + "&" + ownMarker
+  }
 
   function localVideoId(player) {
     if (!player || player.identity !== "mpv" || !player.metadata) return ""
-    var match = /^https:\/\/(?:www\.)?youtube\.com\/watch\?v=([A-Za-z0-9_-]{11})/.exec(String(player.metadata["xesam:url"] || ""))
+    var match = /^https:\/\/www\.youtube\.com\/watch\?v=([A-Za-z0-9_-]{11})&omarchy-media-search=1$/.exec(String(player.metadata["xesam:url"] || ""))
     return match ? match[1] : ""
   }
 
@@ -222,8 +231,9 @@ Item {
     // Silence the current source first. mpv opens its own audio stream, so
     // without this the picked track plays on top of whatever was already
     // going instead of replacing it.
-    // An mpv this shell no longer owns (one started before a restart) would
-    // only pause and linger, so it is stopped, which ends it.
+    // An mpv this widget started before a shell restart is no longer
+    // playerProc, so it would only pause and linger: it is quit instead.
+    // Any other player, mpv included, is only paused.
     if (isLocalStream(activePlayer) && !playerProc.running) {
       if (activePlayer.canQuit) activePlayer.quit()
       else activePlayer.stop()
@@ -451,8 +461,7 @@ Item {
     property string videoId: ""
     // mpv autoloads the MPRIS script from /etc/mpv/scripts, so no --script
     // flag is needed for this player to appear in Mpris.players.
-    command: ["mpv", "--no-video", "--no-terminal",
-              "https://www.youtube.com/watch?v=" + videoId]
+    command: ["mpv", "--no-video", "--no-terminal", root.localUrl(videoId)]
 
     // Fires both when mpv reaches EOF on its own and when we kill it
     // ourselves (new pick, explicit stop). intentionalStop tells those apart
