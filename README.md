@@ -18,6 +18,9 @@ the transport buttons need no special casing for it.
   [Spotify](#spotify)
 - Autoplay related: when a locally streamed track ends on its own, queue the
   next entry from YouTube's auto-generated radio mix for that video
+- Previous / next for YouTube tracks streamed by `mpv`, which plays one URL at
+  a time and offers neither: next plays a related track from the video's radio
+  mix, previous restarts the track or steps back through what played before it
 - Repeat, driven by the active player's own MPRIS `LoopStatus`, so it works for
   any source that supports it — not just tracks this widget started
 - Scrolling title in the bar, album art, album line, and a source list when more
@@ -266,6 +269,10 @@ in `~/.config/omarchy/shell.json`:
 
 The stop button (`󰓛`) appears only while `mpv` is the active source — it stops
 playback this widget started, and means nothing for other players.
+
+For a YouTube track in `mpv`, previous restarts the track once it has played
+for more than 5 seconds and otherwise goes back to the track before it; next
+looks up a related track, which takes a couple of seconds.
 
 Repeat and Autoplay related are mutually exclusive: a looping track never
 reaches EOF, so autoplay would never get a chance to fire. Turning one on clears
