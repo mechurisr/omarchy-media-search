@@ -202,12 +202,15 @@ BarWidget {
       id: glyph
       anchors.verticalCenter: parent.verticalCenter
       text: root.playIcon
-      color: activePlayer && activePlayer.isPlaying ? root.bar.barForeground : Qt.darker(root.bar.barForeground, 1.5)
+      // Only the dimming of a paused player is faded here: the bar fades
+      // its foreground itself, and a second fade on top would trail it.
+      property real dim: activePlayer && activePlayer.isPlaying ? 1 : 1.5
+      color: Qt.darker(root.bar.barForeground, dim)
       font.family: root.bar.fontFamily
       font.pixelSize: Style.font.body
-      Behavior on color {
+      Behavior on dim {
         enabled: !root.bar || root.bar.foregroundAnimationEnabled
-        ColorAnimation { duration: 160 }
+        NumberAnimation { duration: 160 }
       }
     }
 
@@ -664,7 +667,7 @@ BarWidget {
           foreground: root.bar.foreground
           horizontalPadding: Style.spacing.controlPaddingX
           verticalPadding: Style.spacing.controlPaddingY
-          enabled: root.activePlayer && root.activePlayer.canGoPrevious
+          enabled: !!root.mediaService && root.mediaService.canGoPreviousFor(root.activePlayer)
           opacity: enabled ? 1.0 : 0.4
           onClicked: if (root.mediaService) root.mediaService.runAction("previous", false, root.mediaService.playerKey(root.activePlayer))
         }
@@ -685,7 +688,7 @@ BarWidget {
           foreground: root.bar.foreground
           horizontalPadding: Style.spacing.controlPaddingX
           verticalPadding: Style.spacing.controlPaddingY
-          enabled: root.activePlayer && root.activePlayer.canGoNext
+          enabled: !!root.mediaService && root.mediaService.canGoNextFor(root.activePlayer)
           opacity: enabled ? 1.0 : 0.4
           onClicked: if (root.mediaService) root.mediaService.runAction("next", false, root.mediaService.playerKey(root.activePlayer))
         }

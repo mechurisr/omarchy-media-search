@@ -22,6 +22,48 @@ Item {
   property bool autoplayRelated: false
   property string lastLocalVideoId: ""
   property var autoplayHistory: []
+  // mpv gets one URL per track, so its MPRIS player never offers next or
+  // previous. For a YouTube track streamed by mpv, next asks for a related
+  // track and previous walks back through the tracks played before it. The
+  // track is known by its URL rather than by playerProc, so an mpv left
+  // playing across a shell restart still skips.
+  property var localBackStack: []
+
+  function localVideoId(player) {
+    if (!player || player.identity !== "mpv" || !player.metadata) return ""
+    var match = /^https:\/\/(?:www\.)?youtube\.com\/watch\?v=([A-Za-z0-9_-]{11})/.exec(String(player.metadata["xesam:url"] || ""))
+    return match ? match[1] : ""
+  }
+
+  function isLocalStream(player) {
+    return localVideoId(player) !== ""
+  }
+
+  function canGoNextFor(player) {
+    return !!player && (player.canGoNext || isLocalStream(player))
+  }
+
+  function canGoPreviousFor(player) {
+    return !!player && (player.canGoPrevious || isLocalStream(player))
+  }
+
+  // Like most players, previous restarts a track that has been playing a
+  // while, and only steps back from near its start.
+  function localPrevious(player) {
+    if (player.canSeek && player.position > 5) {
+      player.position = 0
+      return true
+    }
+    var stack = localBackStack.slice()
+    var id = stack.pop()
+    if (!id) {
+      if (!player.canSeek) return false
+      player.position = 0
+      return true
+    }
+    localBackStack = stack
+    return playResult(id, true)
+  }
   // Set right before we intentionally kill playerProc (new pick, explicit
   // stop) so its onExited handler can tell that apart from mpv finishing the
   // file on its own.
@@ -76,7 +118,10 @@ Item {
     // YouTube's own auto-generated "radio" mix for this video. The seed
     // itself is usually the first entry, which handleRelatedOutput skips via
     // autoplayHistory.
+    // A mix runs to hundreds of entries, and listing them all takes 10-25s.
+    // The first few are enough to step past autoplayHistory (at most 6).
     command: ["yt-dlp", "--flat-playlist", "--no-warnings", "--ignore-config",
+              "--playlist-items", "1:15",
               "--print", "%(id)s",
               "https://www.youtube.com/watch?v=" + seedId + "&list=RD" + seedId]
 
@@ -154,10 +199,18 @@ Item {
   // that existed beforehand so the newcomer can be identified.
   property var localPlaybackPending: null
 
-  function playResult(resultId) {
+  function playResult(resultId, fromHistory) {
     var id = String(resultId || "").trim()
     if (!id) return false
     if (id.indexOf("spotify:") === 0) return playSpotify(id)
+
+    var current = localVideoId(activePlayer) || lastLocalVideoId
+    if (!fromHistory && current && current !== id) {
+      var stack = localBackStack.slice()
+      stack.push(current)
+      if (stack.length > 20) stack.splice(0, stack.length - 20)
+      localBackStack = stack
+    }
 
     var before = ({})
     for (var i = 0; i < players.length; i++) {
@@ -169,7 +222,13 @@ Item {
     // Silence the current source first. mpv opens its own audio stream, so
     // without this the picked track plays on top of whatever was already
     // going instead of replacing it.
-    pausePlayer(activePlayer)
+    // An mpv this shell no longer owns (one started before a restart) would
+    // only pause and linger, so it is stopped, which ends it.
+    if (isLocalStream(activePlayer) && !playerProc.running) {
+      if (activePlayer.canQuit) activePlayer.quit()
+      else activePlayer.stop()
+    }
+    else pausePlayer(activePlayer)
 
     // Only mark this an "intentional" stop if there's actually a running
     // process to kill — that's the only case onExited will fire and consume
@@ -643,10 +702,6 @@ Item {
     return MediaModel.osdMessage(player, fallback)
   }
 
-  function trackSignature(player) {
-    return MediaModel.trackSignature(player)
-  }
-
   function showOsd(actionLabel, iconName, player) {
     if (!shell) return
     shell.summon("omarchy.osd", JSON.stringify({
@@ -655,37 +710,21 @@ Item {
     }))
   }
 
-  function scheduleOsd(actionLabel, iconName, player, waitForTrackChange, beforeTrackSignature) {
-    if (waitForTrackChange) {
-      pendingTrackOsd = {
-        actionLabel: actionLabel,
-        iconName: iconName,
-        player: player,
-        playerKey: playerKey(player),
-        before: beforeTrackSignature,
-        attempts: 0
-      }
-      trackOsdTimer.restart()
-    } else {
-      Qt.callLater(function() { root.showOsd(actionLabel, iconName, player) })
-    }
-  }
+  // Shows the track a skip lands on, then keeps following the player for a while: quick skips
+  // in a row land one track at a time. A skip that changed nothing by the time it expires,
+  // like the last track of a queue, still gets its OSD.
+  function checkPendingTrackOsd(expired) {
+    var skip = pendingTrackOsd
+    if (!skip) return
 
-  function flushPendingTrackOsd(force) {
-    var pending = pendingTrackOsd
-    if (!pending) return
-
-    var player = playerForKey(pending.playerKey) || pending.player
-    if (force || MediaModel.trackChanged(pending.before, player) || pending.attempts >= 10) {
+    if (MediaModel.skipLanded(skip, skip.player) || (expired && !skip.shown)) {
+      showOsd(skip.actionLabel, skip.iconName, skip.player)
+      skip.message = osdMessage(skip.player, "")
+      skip.shown = true
+      trackOsdTimeout.restart()
+    } else if (expired) {
       pendingTrackOsd = null
-      trackOsdTimer.stop()
-      root.showOsd(pending.actionLabel, pending.iconName, player)
-      return
     }
-
-    pending.attempts = pending.attempts + 1
-    pendingTrackOsd = pending
-    trackOsdTimer.restart()
   }
 
   function selectPlayer(key) {
@@ -745,6 +784,8 @@ Item {
       if (nextStarted) pausePlayer(current)
     }
 
+    // A skip still landing on the old source must not cover the new one's OSD.
+    pendingTrackOsd = null
     if (showFeedback !== false) Qt.callLater(function() {
       root.showOsd("Source", "media-source", next)
     })
@@ -776,8 +817,10 @@ Item {
     var key = playerKey(player)
     var actionLabel = "Play/pause"
     var iconName = "media"
-    var beforeTrackSignature = trackSignature(player)
+    var before = { player: player, message: osdMessage(player, ""), wasPlaying: !!(player && player.isPlaying), shown: false }
     var handled = false
+    // A local skip starts a new mpv, which shows its own track when it lands.
+    var localSkip = false
 
     if (action === "next") {
       actionLabel = "Next"
@@ -785,6 +828,10 @@ Item {
       if (player && player.canGoNext) {
         player.next()
         handled = true
+      } else if (isLocalStream(player)) {
+        playRelated(localVideoId(player))
+        handled = true
+        localSkip = true
       }
     } else if (action === "previous") {
       actionLabel = "Previous"
@@ -792,6 +839,9 @@ Item {
       if (player && player.canGoPrevious) {
         player.previous()
         handled = true
+      } else if (isLocalStream(player)) {
+        handled = localPrevious(player)
+        localSkip = handled
       }
     } else if (action === "play") {
       actionLabel = "Play"
@@ -829,8 +879,27 @@ Item {
     }
 
     if (handled && key) preferredPlayerKey = key
-    if (showFeedback !== false)
-      scheduleOsd(actionLabel, iconName, player, handled && (action === "next" || action === "previous"), beforeTrackSignature)
+    if (showFeedback === false) return handled
+    if (localSkip) {
+      pendingTrackOsd = null
+      return handled
+    }
+
+    // A skip pressed while an earlier one is still landing reads the player mid-skip, and the
+    // player can refuse it, so it joins the earlier one and keeps what that one knew.
+    var skip = action === "next" || action === "previous"
+    var earlier = pendingTrackOsd && pendingTrackOsd.player === player ? pendingTrackOsd : null
+    if (skip && (handled || earlier)) {
+      var pending = earlier || before
+      pending.actionLabel = actionLabel
+      pending.iconName = iconName
+      pendingTrackOsd = pending
+      trackOsdTimeout.restart()
+    } else {
+      // Any other action ends the skip: a pause would leave it waiting on a player to play.
+      pendingTrackOsd = null
+      Qt.callLater(function() { root.showOsd(actionLabel, iconName, player) })
+    }
     return handled
   }
 
@@ -857,11 +926,27 @@ Item {
     }
   }
 
+  // A skip OSD waits on its player's own changes. A browser sends a track's title, artist
+  // and playing state apart, title first, so a burst of them is read once it settles.
+  Connections {
+    target: root.pendingTrackOsd ? root.pendingTrackOsd.player : null
+    enabled: trackOsdTimeout.running
+    function onTrackTitleChanged() { trackOsdSettle.restart() }
+    function onTrackArtistChanged() { trackOsdSettle.restart() }
+    function onIsPlayingChanged() { trackOsdSettle.restart() }
+  }
+
   Timer {
-    id: trackOsdTimer
-    interval: 120
-    repeat: false
-    onTriggered: root.flushPendingTrackOsd(false)
+    id: trackOsdSettle
+    interval: 40
+    onTriggered: root.checkPendingTrackOsd(!trackOsdTimeout.running)
+  }
+
+  Timer {
+    id: trackOsdTimeout
+    interval: 1200
+    // Let a metadata burst that started before expiry settle first.
+    onTriggered: if (!trackOsdSettle.running) root.checkPendingTrackOsd(true)
   }
 
   PwObjectTracker { objects: root.playbackStreams }
