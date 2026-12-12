@@ -4,6 +4,7 @@ import Quickshell.Io
 import Quickshell.Services.Mpris
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 
 BarWidget {
   id: root
@@ -81,6 +82,30 @@ BarWidget {
     if (!q) return
     selectedIndex = -1
     mediaService.search(q)
+  }
+
+  // Paste runs in a separate process so a huge or never-ending clipboard
+  // offer costs at most 2 s and 4 KiB instead of the shell's memory.
+  function pasteQuery() {
+    if (!pasteProc.running) pasteProc.running = true
+  }
+
+  function insertPasted(t) {
+    // The byte cap can split a UTF-8 sequence; drop the dangling remainder.
+    t = t.replace(/\uFFFD+$/, "").replace(/[\r\n\t]+/g, " ")
+    if (!t || !popupOpen) return
+    if (searchField.selectedText !== "")
+      searchField.remove(searchField.selectionStart, searchField.selectionEnd)
+    searchField.insert(searchField.cursorPosition, t)
+  }
+
+  Process {
+    id: pasteProc
+    command: ["sh", "-c", "timeout 2 wl-paste --no-newline --type text | head -c 4096"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.insertPasted(text)
+    }
   }
 
   function focusSearch() {
@@ -181,12 +206,15 @@ BarWidget {
       id: glyph
       anchors.verticalCenter: parent.verticalCenter
       text: root.playIcon
-      color: activePlayer && activePlayer.isPlaying ? root.bar.barForeground : Qt.darker(root.bar.barForeground, 1.5)
+      // Only the dimming of a paused player is faded here: the bar fades
+      // its foreground itself, and a second fade on top would trail it.
+      property real dim: activePlayer && activePlayer.isPlaying ? 1 : 1.5
+      color: Qt.darker(root.bar.barForeground, dim)
       font.family: root.bar.fontFamily
       font.pixelSize: Style.font.body
-      Behavior on color {
+      Behavior on dim {
         enabled: !root.bar || root.bar.foregroundAnimationEnabled
-        ColorAnimation { duration: 160 }
+        NumberAnimation { duration: 160 }
       }
     }
 
@@ -213,7 +241,7 @@ BarWidget {
           id: scrollAnim
           running: labelText.needsScroll && !root.popupOpen && !root.bar.vertical
           loops: Animation.Infinite
-          duration: Math.max(6000, labelText.implicitWidth * 25)
+          duration: Style.duration(Math.max(6000, labelText.implicitWidth * 25))
           from: scrollClip.width
           to: -labelText.implicitWidth
           easing.type: Easing.Linear
@@ -308,27 +336,106 @@ BarWidget {
         width: parent.width
         spacing: Style.space(6)
 
-        TextField {
-          id: searchField
+        // A bare TextEdit rather than the shell's TextField. The TextInput
+        // under every TextField fetches the whole clipboard text on each
+        // clipboard change to update canPaste, with no size or time bound;
+        // TextEdit only checks the offer's MIME types there and still takes
+        // fcitx5 input. The two places TextEdit itself would read clipboard
+        // data, the paste keys and middle-click primary paste, are taken over
+        // below so no offer is ever read inside the shell.
+        Item {
+          id: searchBox
           width: parent.width - searchBtn.width - Style.space(6)
-          placeholderText: root.spotifyMode ? "Search Spotify…" : "Search YouTube…"
-          foreground: root.bar.foreground
-          font.family: root.bar.fontFamily
-          font.pixelSize: Style.font.body
+          height: searchField.implicitHeight + 2 * Style.spacing.inputPaddingY
+            + Border.top(borderSpec) + Border.bottom(borderSpec)
           enabled: root.serviceAvailable
           opacity: enabled ? 1.0 : 0.4
 
-          onAccepted: root.runSearch()
-          Keys.onEscapePressed: root.closeFromPanel()
-          // Down hands the keyboard to the result list; the field keeps Left
-          // and Right for ordinary cursor movement within the query.
-          Keys.onDownPressed: root.enterList()
-          Keys.onTabPressed: root.toggleProvider()
+          readonly property bool hot: hover.hovered
+          readonly property var borderSpec: Border.controlSpec(
+            searchField.activeFocus ? "focus" : (hot ? "hover-cursor" : "normal"),
+            root.bar.foreground, Commons.Color.accent)
 
-          // Layer-shell hands the surface focus on open, but Qt still needs an
-          // item to hold active focus, so claim it once the panel maps.
-          onVisibleChanged: if (visible) Qt.callLater(forceActiveFocus)
-          Component.onCompleted: if (visible) Qt.callLater(forceActiveFocus)
+          HoverHandler { id: hover; cursorShape: Qt.IBeamCursor }
+
+          BorderSurface {
+            anchors.fill: parent
+            color: Style.controlFill(searchField.activeFocus, searchBox.hot, root.bar.foreground, Commons.Color.accent)
+            borderSpec: searchBox.borderSpec
+            radius: Style.cornerRadius
+          }
+
+          Item {
+            id: viewport
+            anchors.fill: parent
+            anchors.leftMargin: Style.spacing.controlPaddingX + Border.left(searchBox.borderSpec)
+            anchors.rightMargin: Style.spacing.controlPaddingX + Border.right(searchBox.borderSpec)
+            clip: true
+
+            Text {
+              anchors.verticalCenter: parent.verticalCenter
+              width: parent.width
+              visible: searchField.text === "" && searchField.preeditText === ""
+              text: root.spotifyMode ? "Search Spotify…" : "Search YouTube…"
+              textFormat: Text.PlainText
+              color: Qt.darker(root.bar.foreground, 1.6)
+              font: searchField.font
+              elide: Text.ElideRight
+            }
+
+            TextEdit {
+              id: searchField
+              anchors.verticalCenter: parent.verticalCenter
+              // TextEdit does not scroll itself; slide it left so the cursor
+              // stays inside the viewport on a long query.
+              x: Math.min(0, viewport.width - cursorRectangle.x - cursorRectangle.width)
+              width: Math.max(viewport.width, implicitWidth)
+              textFormat: TextEdit.PlainText
+              wrapMode: TextEdit.NoWrap
+              color: root.bar.foreground
+              selectionColor: Style.selectionFillFor(root.bar.foreground, Commons.Color.accent)
+              selectedTextColor: root.bar.foreground
+              selectByMouse: true
+              font.family: root.bar.fontFamily
+              font.pixelSize: Style.font.body
+
+              // Single line: anything that slips a line break in (an IME
+              // commit, say) is folded back into spaces.
+              onTextChanged: if (/[\r\n]/.test(text)) {
+                var pos = cursorPosition
+                text = text.replace(/[\r\n]+/g, " ")
+                cursorPosition = Math.min(pos, length)
+              }
+
+              Keys.onPressed: function(event) {
+                if (event.matches(StandardKey.Paste)) {
+                  event.accepted = true
+                  root.pasteQuery()
+                } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                  event.accepted = true
+                  root.runSearch()
+                }
+              }
+              Keys.onEscapePressed: root.closeFromPanel()
+              // Down hands the keyboard to the result list; the field keeps Left
+              // and Right for ordinary cursor movement within the query.
+              Keys.onDownPressed: root.enterList()
+              Keys.onTabPressed: root.toggleProvider()
+
+              // Layer-shell hands the surface focus on open, but Qt still needs an
+              // item to hold active focus, so claim it once the panel maps.
+              onVisibleChanged: if (visible) Qt.callLater(forceActiveFocus)
+              Component.onCompleted: if (visible) Qt.callLater(forceActiveFocus)
+            }
+
+            // Middle click would paste the primary selection straight into
+            // the shell, unbounded. Swallow it and just focus the field.
+            MouseArea {
+              anchors.fill: parent
+              acceptedButtons: Qt.MiddleButton
+              onPressed: searchField.forceActiveFocus()
+            }
+          }
         }
 
         Button {
@@ -407,10 +514,10 @@ BarWidget {
             height: resultInner.implicitHeight + Style.space(8)
             radius: Style.spacing.labelGap
             color: cursorOn || resultHover.hovered
-              ? Style.selectedFillFor(root.bar.foreground, Color.accent)
+              ? Style.selectedFillFor(root.bar.foreground, Commons.Color.accent)
               : "transparent"
             borderSpec: cursorOn
-              ? Border.controlSpec("normal", root.bar.foreground, Color.accent)
+              ? Border.controlSpec("normal", root.bar.foreground, Commons.Color.accent)
               : Border.none()
 
             Row {
@@ -506,21 +613,22 @@ BarWidget {
           width: Style.space(64)
           height: Style.space(64)
           radius: Style.spacing.labelGap
-          color: Style.normalFillFor(root.bar.foreground, Color.accent)
-          borderSpec: Border.controlSpec("normal", root.bar.foreground, Color.accent)
+          color: Style.normalFillFor(root.bar.foreground, Commons.Color.accent)
+          borderSpec: Border.controlSpec("normal", root.bar.foreground, Commons.Color.accent)
 
           Image {
             anchors.fill: parent
             anchors.margins: Style.space(2)
             fillMode: Image.PreserveAspectCrop
             asynchronous: true
-            source: root.activePlayer && root.activePlayer.trackArtUrl ? root.activePlayer.trackArtUrl : ""
+            // Already a local file: the service fetches remote art itself.
+            source: root.mediaService ? root.mediaService.artSource : ""
             visible: source !== ""
           }
 
           Text {
             anchors.centerIn: parent
-            visible: !root.activePlayer || !root.activePlayer.trackArtUrl
+            visible: !root.mediaService || !root.mediaService.artSource
             text: "󰝚"
             color: root.bar.foreground
             font.family: root.bar.fontFamily
@@ -576,7 +684,7 @@ BarWidget {
           foreground: root.bar.foreground
           horizontalPadding: Style.spacing.controlPaddingX
           verticalPadding: Style.spacing.controlPaddingY
-          enabled: root.activePlayer && root.activePlayer.canGoPrevious
+          enabled: !!root.mediaService && root.mediaService.canGoPreviousFor(root.activePlayer)
           opacity: enabled ? 1.0 : 0.4
           onClicked: if (root.mediaService) root.mediaService.runAction("previous", false, root.mediaService.playerKey(root.activePlayer))
         }
@@ -597,7 +705,7 @@ BarWidget {
           foreground: root.bar.foreground
           horizontalPadding: Style.spacing.controlPaddingX
           verticalPadding: Style.spacing.controlPaddingY
-          enabled: root.activePlayer && root.activePlayer.canGoNext
+          enabled: !!root.mediaService && root.mediaService.canGoNextFor(root.activePlayer)
           opacity: enabled ? 1.0 : 0.4
           onClicked: if (root.mediaService) root.mediaService.runAction("next", false, root.mediaService.playerKey(root.activePlayer))
         }
@@ -618,7 +726,8 @@ BarWidget {
           foreground: root.bar.foreground
           horizontalPadding: Style.spacing.controlPaddingX
           verticalPadding: Style.spacing.controlPaddingY
-          visible: root.identity === "mpv" && root.mediaService && root.mediaService.localAudioPlaying
+          visible: !!root.mediaService && root.mediaService.localAudioPlaying
+            && root.mediaService.isLocalStream(root.activePlayer)
           onClicked: {
             if (root.mediaService.watchCurrentVideo()) root.popupOpen = false
           }
@@ -700,8 +809,8 @@ BarWidget {
             width: sourceList.width
             height: sourceInner.implicitHeight + Style.space(10)
             radius: Style.spacing.labelGap
-            color: selected ? Style.selectedFillFor(root.bar.foreground, Color.accent) : "transparent"
-            borderSpec: selected ? Border.controlSpec("normal", root.bar.foreground, Color.accent) : Border.none()
+            color: selected ? Style.selectedFillFor(root.bar.foreground, Commons.Color.accent) : "transparent"
+            borderSpec: selected ? Border.controlSpec("normal", root.bar.foreground, Commons.Color.accent) : Border.none()
 
             Row {
               id: sourceInner

@@ -22,6 +22,57 @@ Item {
   property bool autoplayRelated: false
   property string lastLocalVideoId: ""
   property var autoplayHistory: []
+  // mpv gets one URL per track, so its MPRIS player never offers next or
+  // previous. For a track this widget streams, next asks for a related track
+  // and previous walks back through the tracks played before it.
+  //
+  // Ownership travels with the mpv process itself: the URL it was started
+  // with carries ownMarker, and mpv reports that URL as xesam:url. So an mpv
+  // this widget started is still recognised after a shell restart, while an
+  // mpv launched any other way, even on a YouTube URL, never is, and is only
+  // ever paused, never quit.
+  readonly property string ownMarker: "omarchy-media-search=1"
+  property var localBackStack: []
+
+  function localUrl(id) {
+    return "https://www.youtube.com/watch?v=" + id + "&" + ownMarker
+  }
+
+  function localVideoId(player) {
+    if (!player || player.identity !== "mpv" || !player.metadata) return ""
+    var match = /^https:\/\/www\.youtube\.com\/watch\?v=([A-Za-z0-9_-]{11})&omarchy-media-search=1$/.exec(String(player.metadata["xesam:url"] || ""))
+    return match ? match[1] : ""
+  }
+
+  function isLocalStream(player) {
+    return localVideoId(player) !== ""
+  }
+
+  function canGoNextFor(player) {
+    return !!player && (player.canGoNext || isLocalStream(player))
+  }
+
+  function canGoPreviousFor(player) {
+    return !!player && (player.canGoPrevious || isLocalStream(player))
+  }
+
+  // Like most players, previous restarts a track that has been playing a
+  // while, and only steps back from near its start.
+  function localPrevious(player) {
+    if (player.canSeek && player.position > 5) {
+      player.position = 0
+      return true
+    }
+    var stack = localBackStack.slice()
+    var id = stack.pop()
+    if (!id) {
+      if (!player.canSeek) return false
+      player.position = 0
+      return true
+    }
+    localBackStack = stack
+    return playResult(id, { fromHistory: true, showVideo: watchingLocalVideo })
+  }
   // Set right before we intentionally kill playerProc (new pick, explicit
   // stop) so its onExited handler can tell that apart from mpv finishing the
   // file on its own.
@@ -55,7 +106,7 @@ Item {
     for (var j = 0; j < lines.length; j++) {
       var id = lines[j].trim()
       if (id && !skip[id]) {
-        playResult(id)
+        playResult(id, { showVideo: watchingLocalVideo })
         return
       }
     }
@@ -76,7 +127,10 @@ Item {
     // YouTube's own auto-generated "radio" mix for this video. The seed
     // itself is usually the first entry, which handleRelatedOutput skips via
     // autoplayHistory.
+    // A mix runs to hundreds of entries, and listing them all takes 10-25s.
+    // The first few are enough to step past autoplayHistory (at most 6).
     command: ["yt-dlp", "--flat-playlist", "--no-warnings", "--ignore-config",
+              "--playlist-items", "1:15",
               "--print", "%(id)s",
               "https://www.youtube.com/watch?v=" + seedId + "&list=RD" + seedId]
 
@@ -154,10 +208,22 @@ Item {
   // that existed beforehand so the newcomer can be identified.
   property var localPlaybackPending: null
 
-  function playResult(resultId, showVideo, startAt) {
+  // options: fromHistory (a step back, so it is not pushed onto the back
+  // stack again), showVideo (open an mpv video window instead of streaming
+  // audio only) and startAt (seconds into the track).
+  function playResult(resultId, options) {
+    var opts = options || ({})
     var id = String(resultId || "").trim()
     if (!id) return false
     if (id.indexOf("spotify:") === 0) return playSpotify(id)
+
+    var current = localVideoId(activePlayer) || lastLocalVideoId
+    if (!opts.fromHistory && current && current !== id) {
+      var stack = localBackStack.slice()
+      stack.push(current)
+      if (stack.length > 20) stack.splice(0, stack.length - 20)
+      localBackStack = stack
+    }
 
     var before = ({})
     for (var i = 0; i < players.length; i++) {
@@ -169,7 +235,14 @@ Item {
     // Silence the current source first. mpv opens its own audio stream, so
     // without this the picked track plays on top of whatever was already
     // going instead of replacing it.
-    pausePlayer(activePlayer)
+    // An mpv this widget started before a shell restart is no longer
+    // playerProc, so it would only pause and linger: it is quit instead.
+    // Any other player, mpv included, is only paused.
+    if (isLocalStream(activePlayer) && !playerProc.running) {
+      if (activePlayer.canQuit) activePlayer.quit()
+      else activePlayer.stop()
+    }
+    else pausePlayer(activePlayer)
 
     // Only mark this an "intentional" stop if there's actually a running
     // process to kill — that's the only case onExited will fire and consume
@@ -181,8 +254,8 @@ Item {
     if (playerProc.running) intentionalStop = true
     playerProc.running = false
     playerProc.videoId = id
-    playerProc.showVideo = !!showVideo
-    playerProc.startAt = Math.max(0, Number(startAt) || 0)
+    playerProc.showVideo = !!opts.showVideo
+    playerProc.startAt = Math.max(0, Number(opts.startAt) || 0)
     lastLocalVideoId = id
     rememberAutoplayHistory(id)
     Qt.callLater(function() { playerProc.running = true })
@@ -236,18 +309,21 @@ Item {
 
   readonly property bool localAudioPlaying: playerProc.running && !playerProc.showVideo
     && lastLocalVideoId !== ""
+  // Next and previous keep a video window open rather than dropping back to
+  // audio only.
+  readonly property bool watchingLocalVideo: playerProc.running && playerProc.showVideo
 
   function watchVideo(videoId) {
     var id = String(videoId || "").trim()
     if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return false
-    return playResult(id, true)
+    return playResult(id, { showVideo: true })
   }
 
   function watchCurrentVideo() {
     if (!localAudioPlaying) return false
-    var position = activePlayer && activePlayer.identity === "mpv"
+    var position = localVideoId(activePlayer) === lastLocalVideoId
       && activePlayer.positionSupported ? activePlayer.position : 0
-    return playResult(lastLocalVideoId, true, position)
+    return playResult(lastLocalVideoId, { showVideo: true, startAt: position })
   }
 
   function formatDuration(total) {
@@ -413,8 +489,7 @@ Item {
     // mpv autoloads the MPRIS script from /etc/mpv/scripts, so no --script
     // flag is needed for this player to appear in Mpris.players.
     command: ["mpv", "--no-terminal", showVideo ? "--force-window=yes" : "--no-video",
-              "--start=" + startAt,
-              "https://www.youtube.com/watch?v=" + videoId]
+              "--start=" + startAt, root.localUrl(videoId)]
 
     // Fires both when mpv reaches EOF on its own and when we kill it
     // ourselves (new pick, explicit stop). intentionalStop tells those apart
@@ -448,6 +523,47 @@ Item {
   readonly property string artist: activePlayer ? (activePlayer.trackArtist || "") : ""
   readonly property string album: activePlayer && activePlayer.trackAlbum ? activePlayer.trackAlbum : ""
   readonly property string artUrl: activePlayer && activePlayer.trackArtUrl ? activePlayer.trackArtUrl : ""
+
+  // ---------------------------------------------------------- cover art
+  // What the panel's Image actually loads: always a small PPM written by
+  // art-helper, never the player's own image. The helper downloads a remote
+  // URL with a size and time cap, and decodes both remote and local art in its
+  // own memory-limited process, since a small file can still expand to
+  // gigabytes while Qt decodes it inside the shell. Any other scheme gets no art.
+  readonly property string artHelper: decodeURIComponent(
+    Qt.resolvedUrl("art-helper").toString().replace(/^file:\/\//, ""))
+  property string artSource: ""
+
+  onArtUrlChanged: resolveArt()
+
+  function resolveArt() {
+    var url = artUrl
+    artFetchProc.running = false
+    artSource = ""
+    var mode = url.indexOf("file://") === 0 ? "local" : /^https?:\/\//i.test(url) ? "fetch" : ""
+    if (!mode) return
+    artFetchProc.mode = mode
+    artFetchProc.url = url
+    Qt.callLater(function() { artFetchProc.running = true })
+  }
+
+  Process {
+    id: artFetchProc
+    property string mode: "fetch"
+    property string url: ""
+    command: [root.artHelper, mode, url]
+
+    // The helper echoes the URL back, so a run that finishes after the track
+    // has already moved on cannot put the old cover up.
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var line = text.trim()
+        var tab = line.indexOf("\t")
+        if (tab > 0 && line.slice(tab + 1) === root.artUrl) root.artSource = "file://" + line.slice(0, tab)
+      }
+    }
+  }
   readonly property string identity: activePlayer ? (activePlayer.identity || activePlayer.desktopEntry || "") : ""
 
   function isProxyPlayer(player) {
@@ -609,42 +725,13 @@ Item {
 
   function selectActivePlayer() {
     var preferred = null
-    var trackPlayer = null
-    var trackProxy = null
-    var streamPlayer = null
-    var streamProxy = null
-    var controllablePlayer = null
-    var controllableProxy = null
-    var identityPlayer = null
-    var identityProxy = null
-
     for (var i = 0; i < players.length; i++) {
       var p = players[i]
-      if (!p) continue
-
-      var proxy = isProxyPlayer(p)
-
-      if (preferredPlayerKey && playerKey(p) === preferredPlayerKey && hasMetadata(p)) preferred = p
-
-      if (playerHasPlaybackStream(p)) {
-        if (!proxy && !streamPlayer) streamPlayer = p
-        else if (proxy && !streamProxy) streamProxy = p
-      } else if (hasTrackMetadata(p)) {
-        if (!proxy && !trackPlayer) trackPlayer = p
-        else if (proxy && !trackProxy) trackProxy = p
-      } else if (playerCanControl(p)) {
-        if (!proxy && !controllablePlayer) controllablePlayer = p
-        else if (proxy && !controllableProxy) controllableProxy = p
-      } else if (hasMetadata(p)) {
-        if (!proxy && !identityPlayer) identityPlayer = p
-        else if (proxy && !identityProxy) identityProxy = p
-      }
+      if (p && preferredPlayerKey && playerKey(p) === preferredPlayerKey && hasMetadata(p)) preferred = p
     }
 
     if (preferred && preferred.isPlaying) return preferred
-    var streamCandidate = streamPlayer || streamProxy
-    var streamPreferred = preferred && playerHasPlaybackStream(preferred) ? preferred : null
-    return oldestPlayingPlayer(true) || oldestPlayingPlayer(false) || streamPreferred || streamCandidate || preferred || trackPlayer || trackProxy || controllablePlayer || controllableProxy || identityPlayer || identityProxy || null
+    return oldestPlayingPlayer(true) || oldestPlayingPlayer(false) || MediaModel.idlePlayer(players, preferred, playerHasPlaybackStream)
   }
 
   function labelFor(player) {
@@ -655,10 +742,6 @@ Item {
     return MediaModel.osdMessage(player, fallback)
   }
 
-  function trackSignature(player) {
-    return MediaModel.trackSignature(player)
-  }
-
   function showOsd(actionLabel, iconName, player) {
     if (!shell) return
     shell.summon("omarchy.osd", JSON.stringify({
@@ -667,37 +750,21 @@ Item {
     }))
   }
 
-  function scheduleOsd(actionLabel, iconName, player, waitForTrackChange, beforeTrackSignature) {
-    if (waitForTrackChange) {
-      pendingTrackOsd = {
-        actionLabel: actionLabel,
-        iconName: iconName,
-        player: player,
-        playerKey: playerKey(player),
-        before: beforeTrackSignature,
-        attempts: 0
-      }
-      trackOsdTimer.restart()
-    } else {
-      Qt.callLater(function() { root.showOsd(actionLabel, iconName, player) })
-    }
-  }
+  // Shows the track a skip lands on, then keeps following the player for a while: quick skips
+  // in a row land one track at a time. A skip that changed nothing by the time it expires,
+  // like the last track of a queue, still gets its OSD.
+  function checkPendingTrackOsd(expired) {
+    var skip = pendingTrackOsd
+    if (!skip) return
 
-  function flushPendingTrackOsd(force) {
-    var pending = pendingTrackOsd
-    if (!pending) return
-
-    var player = playerForKey(pending.playerKey) || pending.player
-    if (force || MediaModel.trackChanged(pending.before, player) || pending.attempts >= 10) {
+    if (MediaModel.skipLanded(skip, skip.player) || (expired && !skip.shown)) {
+      showOsd(skip.actionLabel, skip.iconName, skip.player)
+      skip.message = osdMessage(skip.player, "")
+      skip.shown = true
+      trackOsdTimeout.restart()
+    } else if (expired) {
       pendingTrackOsd = null
-      trackOsdTimer.stop()
-      root.showOsd(pending.actionLabel, pending.iconName, player)
-      return
     }
-
-    pending.attempts = pending.attempts + 1
-    pendingTrackOsd = pending
-    trackOsdTimer.restart()
   }
 
   function selectPlayer(key) {
@@ -757,6 +824,8 @@ Item {
       if (nextStarted) pausePlayer(current)
     }
 
+    // A skip still landing on the old source must not cover the new one's OSD.
+    pendingTrackOsd = null
     if (showFeedback !== false) Qt.callLater(function() {
       root.showOsd("Source", "media-source", next)
     })
@@ -788,8 +857,10 @@ Item {
     var key = playerKey(player)
     var actionLabel = "Play/pause"
     var iconName = "media"
-    var beforeTrackSignature = trackSignature(player)
+    var before = { player: player, message: osdMessage(player, ""), wasPlaying: !!(player && player.isPlaying), shown: false }
     var handled = false
+    // A local skip starts a new mpv, which shows its own track when it lands.
+    var localSkip = false
 
     if (action === "next") {
       actionLabel = "Next"
@@ -797,6 +868,10 @@ Item {
       if (player && player.canGoNext) {
         player.next()
         handled = true
+      } else if (isLocalStream(player)) {
+        playRelated(localVideoId(player))
+        handled = true
+        localSkip = true
       }
     } else if (action === "previous") {
       actionLabel = "Previous"
@@ -804,6 +879,9 @@ Item {
       if (player && player.canGoPrevious) {
         player.previous()
         handled = true
+      } else if (isLocalStream(player)) {
+        handled = localPrevious(player)
+        localSkip = handled
       }
     } else if (action === "play") {
       actionLabel = "Play"
@@ -841,8 +919,27 @@ Item {
     }
 
     if (handled && key) preferredPlayerKey = key
-    if (showFeedback !== false)
-      scheduleOsd(actionLabel, iconName, player, handled && (action === "next" || action === "previous"), beforeTrackSignature)
+    if (showFeedback === false) return handled
+    if (localSkip) {
+      pendingTrackOsd = null
+      return handled
+    }
+
+    // A skip pressed while an earlier one is still landing reads the player mid-skip, and the
+    // player can refuse it, so it joins the earlier one and keeps what that one knew.
+    var skip = action === "next" || action === "previous"
+    var earlier = pendingTrackOsd && pendingTrackOsd.player === player ? pendingTrackOsd : null
+    if (skip && (handled || earlier)) {
+      var pending = earlier || before
+      pending.actionLabel = actionLabel
+      pending.iconName = iconName
+      pendingTrackOsd = pending
+      trackOsdTimeout.restart()
+    } else {
+      // Any other action ends the skip: a pause would leave it waiting on a player to play.
+      pendingTrackOsd = null
+      Qt.callLater(function() { root.showOsd(actionLabel, iconName, player) })
+    }
     return handled
   }
 
@@ -869,11 +966,27 @@ Item {
     }
   }
 
+  // A skip OSD waits on its player's own changes. A browser sends a track's title, artist
+  // and playing state apart, title first, so a burst of them is read once it settles.
+  Connections {
+    target: root.pendingTrackOsd ? root.pendingTrackOsd.player : null
+    enabled: trackOsdTimeout.running
+    function onTrackTitleChanged() { trackOsdSettle.restart() }
+    function onTrackArtistChanged() { trackOsdSettle.restart() }
+    function onIsPlayingChanged() { trackOsdSettle.restart() }
+  }
+
   Timer {
-    id: trackOsdTimer
-    interval: 120
-    repeat: false
-    onTriggered: root.flushPendingTrackOsd(false)
+    id: trackOsdSettle
+    interval: 40
+    onTriggered: root.checkPendingTrackOsd(!trackOsdTimeout.running)
+  }
+
+  Timer {
+    id: trackOsdTimeout
+    interval: 1200
+    // Let a metadata burst that started before expiry settle first.
+    onTriggered: if (!trackOsdSettle.running) root.checkPendingTrackOsd(true)
   }
 
   PwObjectTracker { objects: root.playbackStreams }

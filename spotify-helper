@@ -27,6 +27,7 @@ import re
 import secrets
 import socket
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -52,6 +53,11 @@ STATE_FILE = os.path.join(STATE_DIR, "spotify.json")
 
 MPRIS_NAME = "org.mpris.MediaPlayer2.spotify"
 
+# Every Web API answer this helper uses is a few KB; anything past MAX_BODY,
+# or still arriving after BODY_DEADLINE seconds, is treated as a failure.
+MAX_BODY = 1024 * 1024
+BODY_DEADLINE = 20
+
 
 class NotConnected(Exception):
     pass
@@ -66,26 +72,135 @@ class ApiError(Exception):
 
 # ------------------------------------------------------------------ state
 
-def load_state():
+# Every file under STATE_DIR is written through write_private and read through
+# read_private. The names are fixed, so another process running as this user
+# could pre-place a symlink or hard link under one of them; neither function
+# ever follows a link or writes into an existing file. A new file gets an
+# unpredictable name, is created exclusively and without following links, and
+# is then renamed over the old one, which only ever swaps the directory entry.
+
+STATE_READ_LIMIT = 64 * 1024
+
+
+def private_dir(path):
+    """Create path (0700) if needed and return an fd for it, refusing a
+    symlink in its place or a directory owned by someone else."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        with open(STATE_FILE) as f:
-            return json.load(f)
-    except (OSError, ValueError):
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid():
+            raise PermissionError("%s is not owned by this user" % path)
+        if info.st_mode & 0o077:
+            os.fchmod(fd, 0o700)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def is_private_file(info):
+    """A regular file of ours with no other name pointing at it."""
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and info.st_uid == os.getuid())
+
+
+def write_private(directory, name, data):
+    dfd = private_dir(directory)
+    try:
+        try:
+            old = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            old = None
+        if old is not None and not is_private_file(old):
+            raise PermissionError("refusing to replace %s: not a private regular file"
+                                  % os.path.join(directory, name))
+        tmp = ".%s.%s.tmp" % (name, secrets.token_hex(8))
+        # Created 0600 up front rather than chmod'd after, so the refresh
+        # token is never readable by anyone else, not even for a moment.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=dfd)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dfd)
+
+
+def read_private(path):
+    """The contents of path if it is a private regular file, else None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        if not is_private_file(os.fstat(fd)):
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(STATE_READ_LIMIT + 1)
+        return data if len(data) <= STATE_READ_LIMIT else None
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def load_state():
+    data = read_private(STATE_FILE)
+    try:
+        return json.loads(data) if data else None
+    except ValueError:
         return None
 
 
 def save_state(state):
-    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-    tmp = STATE_FILE + ".tmp"
-    # Created 0600 up front rather than chmod'd after, so the refresh token is
-    # never readable by anyone else, not even for a moment.
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(state, f)
-    os.replace(tmp, STATE_FILE)
+    write_private(STATE_DIR, os.path.basename(STATE_FILE), json.dumps(state).encode())
 
 
 # ------------------------------------------------------------------ http
+
+class DrainlessRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib reads a redirect's whole body before following it; close the
+    response first so that read finds nothing."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            fp.close()
+        return new
+
+
+OPENER = urllib.request.build_opener(DrainlessRedirects)
+
+
+def read_body(resp):
+    """Read at most MAX_BODY bytes within BODY_DEADLINE seconds; the socket
+    timeout alone only bounds each read."""
+    deadline = time.monotonic() + BODY_DEADLINE
+    chunks = []
+    size = 0
+    while True:
+        chunk = resp.read1(64 * 1024)
+        if not chunk:
+            return b"".join(chunks)
+        size += len(chunk)
+        if size > MAX_BODY:
+            raise OSError("response body too large")
+        if time.monotonic() > deadline:
+            raise OSError("response body took too long")
+        chunks.append(chunk)
+
 
 def request(method, url, token=None, form=None, body=None):
     headers = {}
@@ -102,8 +217,8 @@ def request(method, url, token=None, form=None, body=None):
         data = b""
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            raw = resp.read()
+        with OPENER.open(req, timeout=15) as resp:
+            raw = read_body(resp)
             # Some player endpoints answer 200 with a non-JSON body (an
             # opaque id) instead of 204; nothing here needs it.
             try:
@@ -113,13 +228,15 @@ def request(method, url, token=None, form=None, body=None):
     except urllib.error.HTTPError as e:
         reason = ""
         try:
-            err = json.loads(e.read()).get("error")
+            err = json.loads(read_body(e)).get("error")
             if isinstance(err, dict):
                 reason = err.get("reason") or err.get("message", "")
             else:
                 reason = str(err or "")
-        except (ValueError, AttributeError):
+        except (ValueError, AttributeError, OSError):
             pass
+        finally:
+            e.close()
         raise ApiError(e.code, reason)
 
 
@@ -381,10 +498,10 @@ SPOTIFYD_STATE_FILE = os.path.join(STATE_DIR, "spotifyd.json")
 
 
 def spotifyd_cooling_down():
+    data = read_private(SPOTIFYD_STATE_FILE)
     try:
-        with open(SPOTIFYD_STATE_FILE) as f:
-            return json.load(f).get("failed_at", 0) + SPOTIFYD_COOLDOWN > time.time()
-    except (OSError, ValueError):
+        return bool(data) and json.loads(data).get("failed_at", 0) + SPOTIFYD_COOLDOWN > time.time()
+    except (ValueError, AttributeError):
         return False
 
 
@@ -395,9 +512,12 @@ def mark_spotifyd(failed):
         except FileNotFoundError:
             pass
         return
-    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-    with open(SPOTIFYD_STATE_FILE, "w") as f:
-        json.dump({"failed_at": time.time()}, f)
+    # Only a cooldown hint: failing to record it must not stop the fallback.
+    try:
+        write_private(STATE_DIR, os.path.basename(SPOTIFYD_STATE_FILE),
+                      json.dumps({"failed_at": time.time()}).encode())
+    except OSError as e:
+        print("Could not record the spotifyd cooldown: %s" % e, file=sys.stderr)
 
 
 def spotifyd_device():

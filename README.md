@@ -20,6 +20,9 @@ the transport buttons need no special casing for it.
   [Spotify](#spotify)
 - Autoplay related: when a locally streamed track ends on its own, queue the
   next entry from YouTube's auto-generated radio mix for that video
+- Previous / next for YouTube tracks streamed by `mpv`, which plays one URL at
+  a time and offers neither: next plays a related track from the video's radio
+  mix, previous restarts the track or steps back through what played before it
 - Repeat, driven by the active player's own MPRIS `LoopStatus`, so it works for
   any source that supports it — not just tracks this widget started
 - Scrolling title in the bar, album art, album line, and a source list when more
@@ -89,8 +92,9 @@ omarchy-shell shell setPluginEnabled omarchy.media true
 
 ### Requirements
 
-`mpv`, `mpv-mpris`, and `yt-dlp`. All three are in `omarchy-base.packages`, so a
-standard Omarchy install already has them and there is nothing extra to install.
+`mpv`, `mpv-mpris`, `yt-dlp`, and `imagemagick` (for cover art). All four are
+in `omarchy-base.packages`, so a standard Omarchy install already has them and
+there is nothing extra to install.
 
 `mpv-mpris` must be autoloaded, which it is when `/etc/mpv/scripts/mpris.so`
 exists — that is where the package puts it. Without it, a track started from the
@@ -193,8 +197,12 @@ A minimal `~/.config/spotifyd/spotifyd.conf`:
 device_name = "Omarchy"
 backend = "pulseaudio"
 use_mpris = true
-autoplay = true
+autoplay = false
 ```
+
+Keep `autoplay = false`. With it on, spotifyd loads a Spotify radio playlist
+once a pick ends, even with Autoplay related off, and leaves it sitting paused
+in the widget. Autoplay related already queues what comes next.
 
 Spotify sometimes refuses librespot-based players the decryption key for an
 account (`error audio key 0 1` in `journalctl --user -u spotifyd`), and the
@@ -269,6 +277,11 @@ Opening a video replaces the plugin's background audio stream with a visible
 `mpv` player. Switching the current track keeps its playback position when
 MPRIS reports it. Closing the video window stops playback.
 
+For a YouTube track in `mpv`, previous restarts the track once it has played
+for more than 5 seconds and otherwise goes back to the track before it; next
+looks up a related track, which takes a couple of seconds. While a video window
+is open, both keep showing video.
+
 Repeat and Autoplay related are mutually exclusive: a looping track never
 reaches EOF, so autoplay would never get a chance to fire. Turning one on clears
 the other.
@@ -284,6 +297,27 @@ refresh token and your app's Client ID in
 `$XDG_STATE_HOME/omarchy-media-search/spotify.json` (mode `0600`). It talks only
 to Spotify's own API. The token never reaches the shell process, and no client
 secret is involved because the login uses PKCE.
+
+The shell never decodes a player's cover art itself. When a player hands over
+a web URL (Spotify, YouTube in `mpv`), `art-helper` downloads it first, keeping
+only `image/*` responses of up to 4 MB that arrive within 10 seconds, and
+following at most 5 redirects without reading their bodies. That
+download, or a local `file://` image of up to 4 MB (a browser tab), is then
+decoded by ImageMagick in a separate process limited in memory, pixel count and
+time, accepting only JPEG, PNG, GIF and WebP, and re-encoded as a stripped PPM
+of at most 256×256 pixels in `$XDG_CACHE_HOME/omarchy-media-search/art` (the
+newest 64 are kept). That PPM is the only image the shell loads.
+
+`spotify-helper` likewise reads at most 1 MB of any Spotify API response,
+error bodies and redirects included, and gives up on a body still arriving
+after 20 seconds.
+
+Both helpers write their state and cache files the same way: into a `0700`
+directory of yours, as a new file with an unpredictable name created
+exclusively and without following symlinks, then renamed over the old one. An
+existing entry is reused or replaced only if it is a regular file of yours
+with a single link, so a symlink or hard link planted under one of those fixed
+names never redirects a write to another file.
 
 ## Develop
 
