@@ -34,6 +34,17 @@ Item {
   readonly property string ownMarker: "omarchy-media-search=1"
   property var localBackStack: []
 
+  // Every id playResult accepts is one of these two shapes, wherever it came
+  // from (search output, the related mix, IPC), so nothing but the id itself
+  // reaches mpv's URL or the Spotify app. Spotify search only returns tracks.
+  function isVideoId(id) {
+    return /^[A-Za-z0-9_-]{11}$/.test(String(id || ""))
+  }
+
+  function isSpotifyTrackUri(id) {
+    return /^spotify:track:[A-Za-z0-9]{22}$/.test(String(id || ""))
+  }
+
   function localUrl(id) {
     return "https://www.youtube.com/watch?v=" + id + "&" + ownMarker
   }
@@ -105,7 +116,7 @@ Item {
     for (var i = 0; i < autoplayHistory.length; i++) skip[autoplayHistory[i]] = true
     for (var j = 0; j < lines.length; j++) {
       var id = lines[j].trim()
-      if (id && !skip[id]) {
+      if (isVideoId(id) && !skip[id]) {
         playResult(id, { showVideo: watchingLocalVideo })
         return
       }
@@ -215,7 +226,8 @@ Item {
     var opts = options || ({})
     var id = String(resultId || "").trim()
     if (!id) return false
-    if (id.indexOf("spotify:") === 0) return playSpotify(id)
+    if (isSpotifyTrackUri(id)) return playSpotify(id)
+    if (!isVideoId(id)) return false
 
     var current = localVideoId(activePlayer) || lastLocalVideoId
     if (!opts.fromHistory && current && current !== id) {
@@ -315,7 +327,7 @@ Item {
 
   function watchVideo(videoId) {
     var id = String(videoId || "").trim()
-    if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return false
+    if (!isVideoId(id)) return false
     return playResult(id, { showVideo: true })
   }
 
