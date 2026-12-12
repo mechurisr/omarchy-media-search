@@ -578,7 +578,8 @@ BarWidget {
 
               Button {
                 id: watchButton
-                text: "Watch"
+                iconText: "󰻏"
+                tooltipText: "Watch"
                 foreground: root.bar.foreground
                 horizontalPadding: Style.spacing.controlPaddingX
                 verticalPadding: Style.spacing.controlPaddingY
@@ -722,7 +723,8 @@ BarWidget {
         }
 
         Button {
-          text: "Watch video"
+          iconText: "󰻏"
+          tooltipText: "Watch video"
           foreground: root.bar.foreground
           horizontalPadding: Style.spacing.controlPaddingX
           verticalPadding: Style.spacing.controlPaddingY
