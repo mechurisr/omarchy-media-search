@@ -71,7 +71,7 @@ Item {
       return true
     }
     localBackStack = stack
-    return playResult(id, true)
+    return playResult(id, { fromHistory: true, showVideo: watchingLocalVideo })
   }
   // Set right before we intentionally kill playerProc (new pick, explicit
   // stop) so its onExited handler can tell that apart from mpv finishing the
@@ -106,7 +106,7 @@ Item {
     for (var j = 0; j < lines.length; j++) {
       var id = lines[j].trim()
       if (id && !skip[id]) {
-        playResult(id)
+        playResult(id, { showVideo: watchingLocalVideo })
         return
       }
     }
@@ -208,13 +208,17 @@ Item {
   // that existed beforehand so the newcomer can be identified.
   property var localPlaybackPending: null
 
-  function playResult(resultId, fromHistory) {
+  // options: fromHistory (a step back, so it is not pushed onto the back
+  // stack again), showVideo (open an mpv video window instead of streaming
+  // audio only) and startAt (seconds into the track).
+  function playResult(resultId, options) {
+    var opts = options || ({})
     var id = String(resultId || "").trim()
     if (!id) return false
     if (id.indexOf("spotify:") === 0) return playSpotify(id)
 
     var current = localVideoId(activePlayer) || lastLocalVideoId
-    if (!fromHistory && current && current !== id) {
+    if (!opts.fromHistory && current && current !== id) {
       var stack = localBackStack.slice()
       stack.push(current)
       if (stack.length > 20) stack.splice(0, stack.length - 20)
@@ -250,6 +254,8 @@ Item {
     if (playerProc.running) intentionalStop = true
     playerProc.running = false
     playerProc.videoId = id
+    playerProc.showVideo = !!opts.showVideo
+    playerProc.startAt = Math.max(0, Number(opts.startAt) || 0)
     lastLocalVideoId = id
     rememberAutoplayHistory(id)
     Qt.callLater(function() { playerProc.running = true })
@@ -299,6 +305,25 @@ Item {
     // process whose onExited will actually consume it.
     if (playerProc.running) intentionalStop = true
     playerProc.running = false
+  }
+
+  readonly property bool localAudioPlaying: playerProc.running && !playerProc.showVideo
+    && lastLocalVideoId !== ""
+  // Next and previous keep a video window open rather than dropping back to
+  // audio only.
+  readonly property bool watchingLocalVideo: playerProc.running && playerProc.showVideo
+
+  function watchVideo(videoId) {
+    var id = String(videoId || "").trim()
+    if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return false
+    return playResult(id, { showVideo: true })
+  }
+
+  function watchCurrentVideo() {
+    if (!localAudioPlaying) return false
+    var position = localVideoId(activePlayer) === lastLocalVideoId
+      && activePlayer.positionSupported ? activePlayer.position : 0
+    return playResult(lastLocalVideoId, { showVideo: true, startAt: position })
   }
 
   function formatDuration(total) {
@@ -459,9 +484,12 @@ Item {
   Process {
     id: playerProc
     property string videoId: ""
+    property bool showVideo: false
+    property real startAt: 0
     // mpv autoloads the MPRIS script from /etc/mpv/scripts, so no --script
     // flag is needed for this player to appear in Mpris.players.
-    command: ["mpv", "--no-video", "--no-terminal", root.localUrl(videoId)]
+    command: ["mpv", "--no-terminal", showVideo ? "--force-window=yes" : "--no-video",
+              "--start=" + startAt, root.localUrl(videoId)]
 
     // Fires both when mpv reaches EOF on its own and when we kill it
     // ourselves (new pick, explicit stop). intentionalStop tells those apart
@@ -470,6 +498,9 @@ Item {
       var wasIntentional = root.intentionalStop
       root.intentionalStop = false
       if (wasIntentional) return
+      // Closing a video window is an intentional end from the viewer's point
+      // of view; do not launch the next audio track behind their back.
+      if (showVideo) return
       if (root.autoplayRelated && root.lastLocalVideoId) root.playRelated(root.lastLocalVideoId)
     }
   }
